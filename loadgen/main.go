@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -32,7 +33,7 @@ type config struct {
 func parseConfig(args []string, out io.Writer) (config, error) {
 	f := flag.NewFlagSet("loadgen", flag.ContinueOnError)
 	f.SetOutput(out)
-	base := f.String("base-url", "http://localhost:5220", "API base URL")
+	base := f.String("base-url", "https://localhost:7102", "HTTPS API base URL")
 	duration := f.Float64("duration", 0, "seconds per stage (required, at least one Vestland route loop)")
 	rps := f.Int("rps", 0, "starting requests per second (required)")
 	maximum := f.Int("max-rps", 0, "final ramp rate (requires --step-rps)")
@@ -50,8 +51,8 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 		return config{}, errors.New("positive --duration and integer --rps are required; timeout and concurrency must also be positive")
 	}
 	u, err := url.Parse(*base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
-		return config{}, errors.New("base-url must be an HTTP(S) URL without a query or fragment")
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return config{}, errors.New("base-url must be an HTTPS URL without a query or fragment")
 	}
 	rates, err := stageRates(*rps, *maximum, *step)
 	if err != nil {
@@ -240,6 +241,8 @@ func (s *counters) snapshot() result { s.Lock(); defer s.Unlock(); return s.resu
 
 func newClient(c config) *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // Load targets may use development certificates.
+	t.ForceAttemptHTTP2 = true
 	t.MaxConnsPerHost = c.concurrency
 	t.MaxIdleConnsPerHost = c.concurrency
 	t.MaxIdleConns = c.concurrency
@@ -263,6 +266,9 @@ func request(ctx context.Context, client *http.Client, base string, bounds bbox,
 			status = response.StatusCode
 			_, readErr := io.Copy(io.Discard, response.Body)
 			closeErr := response.Body.Close()
+			if err == nil && response.ProtoMajor != 2 {
+				err = fmt.Errorf("server responded using %s, HTTP/2 required", response.Proto)
+			}
 			if err == nil {
 				err = readErr
 			}
